@@ -1,6 +1,7 @@
 package timewheel
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -53,7 +54,10 @@ type TimeLevel struct {
 	prec  time.Duration
 	round time.Duration // 一圈时长
 
-	slot atomic.Int32 // 当前槽位
+	// mutex 串行化「推进槽位 + 取出任务」与「读取槽位 + 任务入槽」，
+	// 否则入槽可能落在刚被取走的槽位，要等整整一圈才被处理
+	mutex sync.Mutex
+	slot  atomic.Int32 // 当前槽位；写入需持有 mutex，String 可无锁读取
 
 	buckets []*Bucket
 }
@@ -62,8 +66,35 @@ func (tl *TimeLevel) String() string {
 	return fmt.Sprintf("size=%d, prec=%s, slot=%d", tl.size, tl.prec.String(), tl.slot.Load())
 }
 
-// Level 返回一个层级
+// advance 推进到下一个槽位并取出其中的任务
+func (tl *TimeLevel) advance() (int, *list.List) {
+	tl.mutex.Lock()
+	defer tl.mutex.Unlock()
+
+	slot := (int(tl.slot.Load()) + 1) % tl.size
+	tl.slot.Store(int32(slot))
+
+	return slot, tl.buckets[slot].Reset()
+}
+
+// add 任务入「当前槽位 + mod」，返回槽位；时间轮已停止时 ok 为 false
+func (tl *TimeLevel) add(task *Task, mod int) (slot int, ok bool) {
+	tl.mutex.Lock()
+	defer tl.mutex.Unlock()
+
+	slot = (mod%tl.size + int(tl.slot.Load())) % tl.size
+	return slot, tl.buckets[slot].Add(task)
+}
+
+// Level 返回一个层级；size 和 prec 必须大于 0
 func Level(size int, prec time.Duration) *TimeLevel {
+	if size <= 0 {
+		panic(fmt.Sprintf("timewheel: level size must be positive, got %d", size))
+	}
+	if prec <= 0 {
+		panic(fmt.Sprintf("timewheel: level precision must be positive, got %s", prec))
+	}
+
 	return &TimeLevel{
 		size:    size,
 		prec:    prec,
@@ -187,16 +218,16 @@ func (tw *timewheel) requeue(task *Task) {
 	} else {
 		mod = int((delay + tl.prec - 1) / tl.prec)
 	}
-	slot := (mod%tl.size + int(tl.slot.Load())) % tl.size
 
 	// 任务入槽位
-	if !tl.buckets[slot].Add(task) { // 时间轮已停止
+	slot, ok := tl.add(task, mod)
+	if !ok { // 时间轮已停止
 		tw.abort(task, ErrTimeWheelStopped)
 		return
 	}
 
 	slog.LogAttrs(
-		task.ctx, slog.LevelInfo, "[timewheel] task requeue",
+		task.ctx, slog.LevelDebug, "[timewheel] task requeue",
 		slog.String("task_id", task.ID()),
 		slog.Int64("exec_time", task.execTime.UnixNano()),
 		slog.Int64("delay", delay.Nanoseconds()),
@@ -217,18 +248,15 @@ func (tw *timewheel) scheduler() {
 				case <-tw.ctx.Done(): // 时间轮已停止
 					return
 				case <-ticker.C:
-					slot := (int(tl.slot.Load()) + 1) % tl.size
-					tl.slot.Store(int32(slot))
-					tw.process(tl, slot)
+					slot, taskList := tl.advance()
+					tw.process(tl, slot, taskList)
 				}
 			}
 		}(v)
 	}
 }
 
-func (tw *timewheel) process(tl *TimeLevel, slot int) {
-	taskList := tl.buckets[slot].Reset()
-
+func (tw *timewheel) process(tl *TimeLevel, slot int, taskList *list.List) {
 	go func() {
 		// 同一槽位串行提交；协程池满时，后续任务的派发也会等待。
 		for e := taskList.Front(); e != nil; e = e.Next() {
@@ -385,7 +413,7 @@ func Go(ctx context.Context, taskId string, taskFn TaskFn, execTime time.Time) *
 	return tw.Go(ctx, taskId, taskFn, execTime)
 }
 
-// Close 关闭默认的全局时间轮
+// Stop 停止默认的全局时间轮
 func Stop() {
 	if tw != nil {
 		tw.Stop()

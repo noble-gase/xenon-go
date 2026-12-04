@@ -413,6 +413,12 @@ func TestStopReportsCauseForBlockedSubmission(t *testing.T) {
 	}
 }
 
+func TestLevelRejectsInvalidArguments(t *testing.T) {
+	assert.Panics(t, func() { Level(0, time.Second) })
+	assert.Panics(t, func() { Level(8, 0) })
+	assert.Panics(t, func() { Day(0) })
+}
+
 func waitTaskDone(t *testing.T, task *Task) {
 	t.Helper()
 

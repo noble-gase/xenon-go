@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"runtime"
@@ -17,19 +18,19 @@ func TestPoolExecutesSubmittedTasks(t *testing.T) {
 	defer p.Close()
 
 	var wg sync.WaitGroup
-	var completed int32
+	var completed atomic.Int32
 
 	for range 20 {
 		wg.Add(1)
 		err := p.Go(context.Background(), func(context.Context) {
 			defer wg.Done()
-			atomic.AddInt32(&completed, 1)
+			completed.Add(1)
 		})
 		assert.NoError(t, err)
 	}
 
 	waitGroup(t, &wg, time.Second)
-	assert.Equal(t, int32(20), atomic.LoadInt32(&completed))
+	assert.Equal(t, int32(20), completed.Load())
 }
 
 func TestPoolLimit(t *testing.T) {
@@ -37,30 +38,30 @@ func TestPoolLimit(t *testing.T) {
 	defer p.Close()
 
 	var wg sync.WaitGroup
-	var active int32
-	var maxActive int32
+	var active atomic.Int32
+	var maxActive atomic.Int32
 
 	for range 12 {
 		wg.Add(1)
 		err := p.Go(context.Background(), func(context.Context) {
 			defer wg.Done()
 
-			current := atomic.AddInt32(&active, 1)
+			current := active.Add(1)
 			for {
-				max := atomic.LoadInt32(&maxActive)
-				if current <= max || atomic.CompareAndSwapInt32(&maxActive, max, current) {
+				max := maxActive.Load()
+				if current <= max || maxActive.CompareAndSwap(max, current) {
 					break
 				}
 			}
 
 			time.Sleep(10 * time.Millisecond)
-			atomic.AddInt32(&active, -1)
+			active.Add(-1)
 		})
 		assert.NoError(t, err)
 	}
 
 	waitGroup(t, &wg, time.Second)
-	assert.LessOrEqual(t, atomic.LoadInt32(&maxActive), int32(2))
+	assert.LessOrEqual(t, maxActive.Load(), int32(2))
 }
 
 func TestGoReturnsContextErrorWhenBlocked(t *testing.T) {
@@ -131,11 +132,13 @@ func TestRecover(t *testing.T) {
 }
 
 func TestWorkerLRUSkipsBusyWorkers(t *testing.T) {
-	lru := NewWorkerLRU()
+	lru := &workerLRU{
+		wkList: list.New(),
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	w := &worker{id: 1, ctx: ctx, cancel: cancel}
+	w := &worker{ctx: ctx, cancel: cancel}
 	lru.Upsert(w)
 	w.keepalive.Store(time.Now().Add(-time.Hour).UnixNano())
 	w.busy.Store(true)

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"log/slog"
@@ -73,8 +74,7 @@ type pool struct {
 	capacity int
 	prefill  int
 
-	uniqID  atomic.Int64
-	workers *WorkerLRU
+	workers *workerLRU
 
 	// live 在协程实际退出时递减，LRU 提前标记回收不会释放并发名额。
 	live atomic.Int64
@@ -234,8 +234,6 @@ func (p *pool) spawn() {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	wk := &worker{
-		id: p.uniqID.Add(1),
-
 		ctx:    ctx,
 		cancel: cancel,
 	}
@@ -333,7 +331,9 @@ func New(cap int, opts ...Option) Pool {
 
 		capacity: cap,
 
-		workers: NewWorkerLRU(),
+		workers: &workerLRU{
+			wkList: list.New(),
+		},
 
 		idleTimeout: 10 * time.Minute,
 
@@ -369,7 +369,7 @@ func New(cap int, opts ...Option) Pool {
 
 	if p.panicFn == nil {
 		p.panicFn = func(ctx context.Context, err any, stack []byte) {
-			slog.LogAttrs(ctx, slog.LevelError, "panic recoverd", slog.Any("error", err), slog.String("stack", string(debug.Stack())))
+			slog.LogAttrs(ctx, slog.LevelError, "panic recovered", slog.Any("error", err), slog.String("stack", string(stack)))
 		}
 	}
 

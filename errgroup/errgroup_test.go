@@ -3,6 +3,7 @@ package errgroup
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -200,24 +201,84 @@ func TestBurstSpawnsEnoughWorkers(t *testing.T) {
 	}
 }
 
-func TestGoAfterWaitPanicsWithLimit(t *testing.T) {
-	eg := WithContext(context.Background(), 1)
-	assert.NoError(t, eg.Wait())
-	assert.Panics(t, func() {
-		eg.Go(func(context.Context) error { return nil })
+func TestGoAfterWaitPanics(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		eg := WithContext(context.Background(), limit)
+		assert.NoError(t, eg.Wait())
+		assert.Panics(t, func() {
+			eg.Go(func(context.Context) error { return nil })
+		}, "limit=%d", limit)
+	}
+}
+
+func TestGoexitDoesNotStallQueue(t *testing.T) {
+	g := WithContext(context.Background(), 1).(*group)
+
+	ran := make(chan struct{})
+	g.Go(func(context.Context) error {
+		runtime.Goexit()
+		return nil
 	})
+	g.Go(func(context.Context) error {
+		close(ran)
+		return nil
+	})
+
+	finished := make(chan error, 1)
+	go func() { finished <- g.Wait() }()
+
+	select {
+	case err := <-finished:
+		assert.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued task stalled after runtime.Goexit")
+	}
+	<-ran
+
+	g.mutex.Lock()
+	remain := g.remain
+	g.mutex.Unlock()
+	assert.Equal(t, 0, remain, "replacement worker should hold the only slot")
+}
+
+func TestSkipWhenParentCanceled(t *testing.T) {
+	errStop := errors.New("stop")
+	parent, cancel := context.WithCancelCause(context.Background())
+	cancel(errStop)
+
+	for _, limit := range []int{0, 1} {
+		eg := WithContext(parent, limit)
+		var called atomic.Bool
+		eg.Go(func(context.Context) error {
+			called.Store(true)
+			return nil
+		})
+		assert.ErrorIs(t, eg.Wait(), errStop, "limit=%d", limit)
+		assert.False(t, called.Load(), "limit=%d", limit)
+	}
 }
 
 func TestRecover(t *testing.T) {
-	eg := WithContext(context.Background(), 1)
-	eg.Go(func(context.Context) (err error) {
-		panic("oh my god!")
-	})
+	errInner := errors.New("inner")
 
-	err := eg.Wait()
-	assert.Error(t, err)
-	assert.True(t, strings.Contains(err.Error(), "panic recovered"), "error should contain panic info: %v", err)
-	assert.True(t, strings.Contains(err.Error(), "oh my god!"), "error should contain panic value: %v", err)
+	for _, limit := range []int{0, 1} {
+		eg := WithContext(context.Background(), limit)
+		eg.Go(func(context.Context) (err error) {
+			panic("oh my god!")
+		})
+
+		err := eg.Wait()
+		var pe *PanicError
+		assert.ErrorAs(t, err, &pe)
+		assert.Equal(t, "oh my god!", pe.Value)
+		assert.NotEmpty(t, pe.Stack)
+		assert.True(t, strings.Contains(err.Error(), "panic recovered"), "error should contain panic info: %v", err)
+		assert.False(t, strings.Contains(err.Error(), "goroutine"), "error string should not contain stack: %v", err)
+
+		eg = WithContext(context.Background(), limit)
+		eg.Go(func(context.Context) error { panic(errInner) })
+		assert.ErrorIs(t, eg.Wait(), errInner)
+	}
 }
 
 func TestZeroGroup(t *testing.T) {
@@ -235,21 +296,20 @@ func TestZeroGroup(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		eg := WithContext(context.Background(), 0)
+		// 按顺序逐个执行，保证 Wait 返回第一个错误
+		eg := WithContext(context.Background(), 1)
 
 		var firstErr error
-		for i, err := range tc.errs {
-			err := err
+		for _, err := range tc.errs {
 			eg.Go(func(context.Context) error { return err })
 
 			if firstErr == nil && err != nil {
 				firstErr = err
 			}
+		}
 
-			if gErr := eg.Wait(); gErr != firstErr {
-				t.Errorf("after g.Go(func() error { return err }) for err in %v\n"+
-					"g.Wait() = %v; want %v", tc.errs[:i+1], err, firstErr)
-			}
+		if gErr := eg.Wait(); gErr != firstErr {
+			t.Errorf("errs %v: g.Wait() = %v; want %v", tc.errs, gErr, firstErr)
 		}
 	}
 }
