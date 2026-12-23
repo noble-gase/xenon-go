@@ -43,7 +43,10 @@ type TimeWheel interface {
 	// 若需脱离调用方取消信号，可由业务显式使用 context.WithoutCancel(ctx)。
 	Go(ctx context.Context, taskId string, taskFn TaskFn, execTime time.Time) *Task
 
-	// Stop 终止时间轮，残留任务的 context 以 ErrTimeWheelStopped 释放并触发 CancelFn
+	// Stop 终止时间轮，残留任务的 context 以 ErrTimeWheelStopped 释放并触发 CancelFn。
+	//
+	// Stop 会关闭时间轮使用的协程池，包括通过 WithWorkerPool 传入的池。
+	// 若该池与其他模块共享，Stop 后其他使用方也无法再提交任务。
 	Stop()
 }
 
@@ -413,7 +416,7 @@ func Go(ctx context.Context, taskId string, taskFn TaskFn, execTime time.Time) *
 	return tw.Go(ctx, taskId, taskFn, execTime)
 }
 
-// Stop 停止默认的全局时间轮
+// Stop 停止默认的全局时间轮，并关闭其使用的协程池
 func Stop() {
 	if tw != nil {
 		tw.Stop()
