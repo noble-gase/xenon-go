@@ -294,10 +294,9 @@ func (tw *timewheel) do(task *Task) {
 	default:
 	}
 
-	// 先入池后等待 vs time.AfterFunc：
-	//  - 先入池后等待：排队耗时发生在等待前且被重新计算的剩余延迟抵消，精度高；
-	//    等待期间占用池协程，但不超过一个最小精度周期，影响可忽略；
-	//  - AfterFunc：先等待后入池，等待期间不占协程，但到期后才入池，排队耗时直接成为迟到误差（批量到期时可达秒级）
+	// 先入池后等待 vs 先等待后入池：
+	//  - 先入池后等待：等待期间占用协程，排队耗时发生在等待前且被重新计算的剩余延迟抵消，精度高（协程占用不超过一个最小精度周期，影响可忽略）
+	//  - 先等待后入池：等待期间不占协程，但到期后才入池，排队耗时直接成为迟到误差（批量到期时可达秒级）
 	err := tw.pool.Go(task.ctx, func(ctx context.Context) {
 		// 异常退出时兜底释放 context；panic 仍由协程池处理。
 		defer task.cancel(context.Canceled)
@@ -397,28 +396,34 @@ func New(opts ...Option) TimeWheel {
 }
 
 var (
-	tw   TimeWheel
+	tw   atomic.Pointer[timewheel]
 	once sync.Once
 )
 
 // Init 初始化默认的全局时间轮
 func Init(opts ...Option) {
-	tw = New(opts...)
+	tw.Store(New(opts...).(*timewheel))
 }
 
 // Go 使用默认的全局时间轮
 func Go(ctx context.Context, taskId string, taskFn TaskFn, execTime time.Time) *Task {
-	if tw == nil {
+	t := tw.Load()
+	if t == nil {
 		once.Do(func() {
-			tw = New()
+			v := New().(*timewheel)
+			// 并发的 Init 已抢先设置，以 Init 为准，丢弃默认时间轮
+			if !tw.CompareAndSwap(nil, v) {
+				v.Stop()
+			}
 		})
+		t = tw.Load()
 	}
-	return tw.Go(ctx, taskId, taskFn, execTime)
+	return t.Go(ctx, taskId, taskFn, execTime)
 }
 
 // Stop 停止默认的全局时间轮，并关闭其使用的协程池
 func Stop() {
-	if tw != nil {
-		tw.Stop()
+	if t := tw.Load(); t != nil {
+		t.Stop()
 	}
 }

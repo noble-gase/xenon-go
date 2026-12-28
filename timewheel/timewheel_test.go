@@ -13,6 +13,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// 未调用 Init 时并发首次调用全局 Go，懒初始化不能有数据竞争（需配合 -race）
+func TestGlobalGoConcurrentFirstCall(t *testing.T) {
+	const n = 64
+
+	var callers sync.WaitGroup
+	start := make(chan struct{})
+
+	for range n {
+		callers.Go(func() {
+			<-start
+			task := Go(context.Background(), "global", func(context.Context, *Task) {}, time.Now().Add(time.Hour))
+			assert.NotNil(t, task)
+		})
+	}
+	close(start)
+
+	callers.Wait()
+}
+
 func TestTimeWheelRunsTaskOnceAndReleasesContext(t *testing.T) {
 	for _, delay := range []time.Duration{0, 30 * time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {

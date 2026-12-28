@@ -380,36 +380,43 @@ func New(cap int, opts ...Option) Pool {
 }
 
 var (
-	pp   Pool
+	pp   atomic.Pointer[pool]
 	once sync.Once
 )
 
 // Init 初始化默认的全局Pool
 func Init(cap int, opts ...Option) {
-	pp = New(cap, opts...)
+	pp.Store(New(cap, opts...).(*pool))
 }
 
 // Go 使用默认的全局Pool
 func Go(ctx context.Context, fn func(ctx context.Context)) error {
-	if pp == nil {
+	p := pp.Load()
+	if p == nil {
 		once.Do(func() {
-			pp = New(defaultCap, WithCacheSize(defaultCache))
+			v := New(defaultCap, WithCacheSize(defaultCache)).(*pool)
+			// 并发的 Init 已抢先设置，以 Init 为准，丢弃默认池
+			if !pp.CompareAndSwap(nil, v) {
+				v.Close()
+			}
 		})
+		p = pp.Load()
 	}
-	return pp.Go(ctx, fn)
+	return p.Go(ctx, fn)
 }
 
 // Close 关闭默认的全局Pool
 func Close() {
-	if pp != nil {
-		pp.Close()
+	if p := pp.Load(); p != nil {
+		p.Close()
 	}
 }
 
 // Shutdown 关闭默认的全局Pool，由 ctx 控制等待时长
 func Shutdown(ctx context.Context) error {
-	if pp == nil {
+	p := pp.Load()
+	if p == nil {
 		return nil
 	}
-	return pp.Shutdown(ctx)
+	return p.Shutdown(ctx)
 }

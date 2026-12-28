@@ -13,6 +13,32 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// 未调用 Init 时并发首次调用全局 Go，懒初始化不能有数据竞争（需配合 -race）
+func TestGlobalGoConcurrentFirstCall(t *testing.T) {
+	const n = 64
+
+	var callers, tasks sync.WaitGroup
+	var executed atomic.Int64
+	start := make(chan struct{})
+
+	tasks.Add(n)
+	for range n {
+		callers.Go(func() {
+			<-start
+			err := Go(context.Background(), func(context.Context) {
+				defer tasks.Done()
+				executed.Add(1)
+			})
+			assert.NoError(t, err)
+		})
+	}
+	close(start)
+
+	callers.Wait()
+	waitGroup(t, &tasks, 3*time.Second)
+	assert.Equal(t, int64(n), executed.Load())
+}
+
 func TestPoolExecutesSubmittedTasks(t *testing.T) {
 	p := New(2)
 	defer p.Close()
