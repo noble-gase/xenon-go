@@ -1,8 +1,10 @@
 package timewheel
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +15,88 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// resetGlobal 还原全局状态，使用例之间互不影响
+func resetGlobal(t *testing.T) {
+	t.Helper()
+
+	reset := func() {
+		Stop()
+		tw.Store(nil)
+		once = sync.Once{}
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// captureLog 将默认日志重定向到缓冲区；slog 的 Handler 自带锁，读取须在并发写入结束后
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+func TestGlobalInitOnlyFirstTakesEffect(t *testing.T) {
+	logs := captureLog(t)
+	resetGlobal(t)
+
+	Init(WithTimeLevel(Second()))
+	first := tw.Load()
+	assert.NotContains(t, logs.String(), "Init ignored")
+	Init(WithTimeLevel(Minute(), Second()))
+	assert.Contains(t, logs.String(), "Init ignored")
+	assert.Same(t, first, tw.Load())
+	assert.Len(t, tw.Load().levels, 1)
+}
+
+func TestGlobalInitAfterGoIsIgnored(t *testing.T) {
+	resetGlobal(t)
+
+	Go(context.Background(), "global", func(context.Context, *Task) {}, time.Now().Add(time.Hour))
+	first := tw.Load()
+	Init(WithTimeLevel(Second()))
+	assert.Same(t, first, tw.Load())
+	assert.Len(t, tw.Load().levels, 3)
+}
+
+// Init 与首次 Go 并发时只能产生一个实例（需配合 -race）
+func TestGlobalConcurrentInitAndGo(t *testing.T) {
+	for range 50 {
+		resetGlobal(t)
+
+		const n = 16
+		var callers sync.WaitGroup
+		var seen [2 * n]*timewheel
+		start := make(chan struct{})
+		for i := range n {
+			callers.Go(func() {
+				<-start
+				Init(WithTimeLevel(Second()))
+				seen[i] = tw.Load()
+			})
+			callers.Go(func() {
+				<-start
+				Go(context.Background(), "global", func(context.Context, *Task) {}, time.Now().Add(time.Minute))
+				seen[n+i] = tw.Load()
+			})
+		}
+		close(start)
+		callers.Wait()
+
+		for _, v := range seen {
+			assert.Same(t, tw.Load(), v)
+		}
+	}
+}
+
 // 未调用 Init 时并发首次调用全局 Go，懒初始化不能有数据竞争（需配合 -race）
 func TestGlobalGoConcurrentFirstCall(t *testing.T) {
+	logs := captureLog(t)
+	resetGlobal(t)
+
 	const n = 64
 
 	var callers sync.WaitGroup
@@ -30,6 +112,7 @@ func TestGlobalGoConcurrentFirstCall(t *testing.T) {
 	close(start)
 
 	callers.Wait()
+	assert.NotContains(t, logs.String(), "Init ignored", "Go 的懒初始化不应告警")
 }
 
 func TestTimeWheelRunsTaskOnceAndReleasesContext(t *testing.T) {

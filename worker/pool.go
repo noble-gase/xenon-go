@@ -359,17 +359,17 @@ func New(cap int, opts ...Option) Pool {
 		p.cache = make(chan *task, p.cacheSize)
 	}
 
-	// 预填充
+	if p.panicFn == nil {
+		p.panicFn = func(ctx context.Context, err any, stack []byte) {
+			slog.LogAttrs(ctx, slog.LevelError, "panic recovered", slog.Any("error", err), slog.String("stack", string(stack)))
+		}
+	}
+
+	// 预填充（在 panicFn 就绪之后，工作协程会读它）
 	if p.prefill > 0 {
 		count := min(p.prefill, p.capacity)
 		for range count {
 			p.spawn()
-		}
-	}
-
-	if p.panicFn == nil {
-		p.panicFn = func(ctx context.Context, err any, stack []byte) {
-			slog.LogAttrs(ctx, slog.LevelError, "panic recovered", slog.Any("error", err), slog.String("stack", string(stack)))
 		}
 	}
 
@@ -384,22 +384,30 @@ var (
 	once sync.Once
 )
 
-// Init 初始化默认的全局Pool
+// Init 初始化默认的全局Pool，仅首次生效。
+//
+// 已初始化时（包括 Go 触发的默认初始化）忽略并输出告警日志，因此应在首次调用 Go 之前执行；
+// Close / Shutdown 之后也不会重新初始化
 func Init(cap int, opts ...Option) {
-	pp.Store(New(cap, opts...).(*pool))
+	if !setup(cap, opts...) {
+		slog.Warn("[worker] global pool already initialized, Init ignored", slog.Int("cap", cap))
+	}
 }
 
-// Go 使用默认的全局Pool
+// setup 创建全局Pool，返回本次调用是否生效
+func setup(cap int, opts ...Option) (ok bool) {
+	once.Do(func() {
+		pp.Store(New(cap, opts...).(*pool))
+		ok = true
+	})
+	return ok
+}
+
+// Go 使用默认的全局Pool，未初始化时按默认配置创建
 func Go(ctx context.Context, fn func(ctx context.Context)) error {
 	p := pp.Load()
 	if p == nil {
-		once.Do(func() {
-			v := New(defaultCap, WithCacheSize(defaultCache)).(*pool)
-			// 并发的 Init 已抢先设置，以 Init 为准，丢弃默认池
-			if !pp.CompareAndSwap(nil, v) {
-				v.Close()
-			}
-		})
+		setup(defaultCap, WithCacheSize(defaultCache))
 		p = pp.Load()
 	}
 	return p.Go(ctx, fn)

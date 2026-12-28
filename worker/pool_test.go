@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -13,8 +15,88 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// resetGlobal 还原全局状态，使用例之间互不影响
+func resetGlobal(t *testing.T) {
+	t.Helper()
+
+	reset := func() {
+		Close()
+		pp.Store(nil)
+		once = sync.Once{}
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// captureLog 将默认日志重定向到缓冲区；slog 的 Handler 自带锁，读取须在并发写入结束后
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+func TestGlobalInitOnlyFirstTakesEffect(t *testing.T) {
+	logs := captureLog(t)
+	resetGlobal(t)
+
+	Init(2)
+	first := pp.Load()
+	assert.NotContains(t, logs.String(), "Init ignored")
+	Init(3)
+	assert.Contains(t, logs.String(), "Init ignored")
+	assert.Same(t, first, pp.Load())
+	assert.Equal(t, 2, pp.Load().capacity)
+}
+
+func TestGlobalInitAfterGoIsIgnored(t *testing.T) {
+	resetGlobal(t)
+
+	assert.NoError(t, Go(context.Background(), func(context.Context) {}))
+	first := pp.Load()
+	Init(3)
+	assert.Same(t, first, pp.Load())
+	assert.Equal(t, defaultCap, pp.Load().capacity)
+}
+
+// Init 与首次 Go 并发时只能产生一个实例（需配合 -race）
+func TestGlobalConcurrentInitAndGo(t *testing.T) {
+	for range 50 {
+		resetGlobal(t)
+
+		const n = 16
+		var callers sync.WaitGroup
+		var seen [2 * n]*pool
+		start := make(chan struct{})
+		for i := range n {
+			callers.Go(func() {
+				<-start
+				Init(i + 1)
+				seen[i] = pp.Load()
+			})
+			callers.Go(func() {
+				<-start
+				assert.NoError(t, Go(context.Background(), func(context.Context) {}))
+				seen[n+i] = pp.Load()
+			})
+		}
+		close(start)
+		callers.Wait()
+
+		for _, p := range seen {
+			assert.Same(t, pp.Load(), p)
+		}
+	}
+}
+
 // 未调用 Init 时并发首次调用全局 Go，懒初始化不能有数据竞争（需配合 -race）
 func TestGlobalGoConcurrentFirstCall(t *testing.T) {
+	logs := captureLog(t)
+	resetGlobal(t)
+
 	const n = 64
 
 	var callers, tasks sync.WaitGroup
@@ -37,6 +119,7 @@ func TestGlobalGoConcurrentFirstCall(t *testing.T) {
 	callers.Wait()
 	waitGroup(t, &tasks, 3*time.Second)
 	assert.Equal(t, int64(n), executed.Load())
+	assert.NotContains(t, logs.String(), "Init ignored", "Go 的懒初始化不应告警")
 }
 
 func TestPoolExecutesSubmittedTasks(t *testing.T) {

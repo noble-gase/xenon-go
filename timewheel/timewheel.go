@@ -400,22 +400,30 @@ var (
 	once sync.Once
 )
 
-// Init 初始化默认的全局时间轮
+// Init 初始化默认的全局时间轮，仅首次生效。
+//
+// 已初始化时（包括 Go 触发的默认初始化）忽略并输出告警日志，因此应在首次调用 Go 之前执行；
+// Stop 之后也不会重新初始化。被忽略时，通过 WithWorkerPool 传入的池仍由调用方负责关闭
 func Init(opts ...Option) {
-	tw.Store(New(opts...).(*timewheel))
+	if !setup(opts...) {
+		slog.Warn("[timewheel] global timewheel already initialized, Init ignored")
+	}
 }
 
-// Go 使用默认的全局时间轮
+// setup 创建全局时间轮，返回本次调用是否生效
+func setup(opts ...Option) (ok bool) {
+	once.Do(func() {
+		tw.Store(New(opts...).(*timewheel))
+		ok = true
+	})
+	return ok
+}
+
+// Go 使用默认的全局时间轮，未初始化时按默认配置创建
 func Go(ctx context.Context, taskId string, taskFn TaskFn, execTime time.Time) *Task {
 	t := tw.Load()
 	if t == nil {
-		once.Do(func() {
-			v := New().(*timewheel)
-			// 并发的 Init 已抢先设置，以 Init 为准，丢弃默认时间轮
-			if !tw.CompareAndSwap(nil, v) {
-				v.Stop()
-			}
-		})
+		setup()
 		t = tw.Load()
 	}
 	return t.Go(ctx, taskId, taskFn, execTime)
